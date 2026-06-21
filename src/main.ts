@@ -369,7 +369,7 @@ function wireCompletionRequestToPiContext(
   const toolCallNames = new Map<string, string>();
   for (const message of asMany(request.chat_history)) {
     const converted = wireMessageToPiMessage(message, toolCallNames);
-    if (converted) messages.push(converted);
+    appendPiMessage(messages, converted);
   }
   if (request.documents.length > 0) {
     throw new Error(
@@ -431,6 +431,45 @@ function wireMessageToPiMessage(
       : "stop",
     timestamp: Date.now(),
   };
+}
+
+function appendPiMessage(messages: PiMessage[], message: PiMessage): void {
+  const previous = messages[messages.length - 1];
+  if (
+    isAssistantTextOnlyMessage(previous) &&
+    isAssistantTextOnlyMessage(message)
+  ) {
+    previous.content = [
+      {
+        type: "text",
+        text: assistantText(previous) + assistantText(message),
+      },
+    ];
+    return;
+  }
+
+  messages.push(message);
+}
+
+function isAssistantTextOnlyMessage(
+  message: PiMessage | undefined,
+): message is AssistantMessage {
+  return (
+    message?.role === "assistant" &&
+    message.content.length > 0 &&
+    message.content.every((block) => block.type === "text")
+  );
+}
+
+function assistantText(message: AssistantMessage): string {
+  return message.content
+    .map((block) => {
+      if (block.type !== "text") {
+        throw new Error("internal error: non-text block in assistant text message");
+      }
+      return block.text;
+    })
+    .join("");
 }
 
 function assistantContentToPi(
