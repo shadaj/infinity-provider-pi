@@ -176,7 +176,7 @@ async function listModels(): Promise<InfinityModelEntry[]> {
   const models = includeUnavailable
     ? modelRegistry.getAll()
     : modelRegistry.getAvailable();
-  return models.map(toModelEntry);
+  return [...models].reverse().map(toModelEntry);
 }
 
 async function invokeModel(
@@ -465,7 +465,9 @@ function assistantText(message: AssistantMessage): string {
   return message.content
     .map((block) => {
       if (block.type !== "text") {
-        throw new Error("internal error: non-text block in assistant text message");
+        throw new Error(
+          "internal error: non-text block in assistant text message",
+        );
       }
       return block.text;
     })
