@@ -27,20 +27,21 @@ import type { AgentSessionServices } from "@earendil-works/pi-coding-agent";
 import type {
   InfinityAssistantContent,
   InfinityCompletionRequest,
-  InfinityMediaContent,
+  InfinityImage,
+  InfinityImageMediaType,
   InfinityMessage,
   InfinityModelEntry,
   InfinityProviderRequest,
   InfinityProviderResponse,
-  InfinityRawToolCall,
-  InfinityReasoningBlock,
-  InfinityRigUsage,
+  InfinityReasoning,
+  InfinityReasoningContent,
+  InfinityStreamChunk,
+  InfinityToolCall,
   InfinityToolDefinition,
   InfinityToolResult,
   InfinityToolResultContent,
   InfinityUserContent,
-  InfinityWireStreamItem,
-  OneOrMany,
+  InfinityUsage,
 } from "./infinity-types.js";
 
 type WriteLine = (value: InfinityProviderResponse) => void;
@@ -69,8 +70,11 @@ const providerResponse = {
     Models: models,
   }),
   invokeStarted: (): InfinityProviderResponse => "InvokeStarted",
-  chunk: (item: InfinityWireStreamItem): InfinityProviderResponse => ({
-    Chunk: item,
+  chunk: (item: InfinityStreamChunk): InfinityProviderResponse => ({
+    Chunk: { Ok: item },
+  }),
+  chunkError: (message: unknown): InfinityProviderResponse => ({
+    Chunk: { Err: String(message) },
   }),
   streamEnd: (): InfinityProviderResponse => "StreamEnd",
   error: (message: unknown): InfinityProviderResponse => ({
@@ -79,57 +83,44 @@ const providerResponse = {
 };
 
 const wireItem = {
-  message: (text: string): InfinityWireStreamItem => ({ Message: text }),
+  text: (text: string): InfinityStreamChunk => ({ Text: text }),
   reasoningDelta: (
-    reasoning: string,
+    text: string,
     id: string | null = null,
-  ): InfinityWireStreamItem => ({ ReasoningDelta: { id, reasoning } }),
+  ): InfinityStreamChunk => ({ ReasoningDelta: { id, text } }),
   toolCall: ({
     id,
     name,
     arguments: args,
-    thoughtSignature,
-  }: PiToolCall): InfinityWireStreamItem => ({
+  }: PiToolCall): InfinityStreamChunk => ({
     ToolCall: {
       id,
-      internal_call_id: id,
-      call_id: null,
-      name,
-      arguments: args,
-      signature: thoughtSignature ?? null,
-      additional_params: null,
+      function: { name, arguments: args },
     },
   }),
-  toolCallNameDelta: ({ id, name }: PiToolCall): InfinityWireStreamItem => ({
+  toolCallNameDelta: ({ id, name }: PiToolCall): InfinityStreamChunk => ({
     ToolCallDelta: {
       id,
-      internal_call_id: id,
       content: { Name: name },
     },
   }),
   toolCallArgumentDelta: (
     { id }: PiToolCall,
     delta: string,
-  ): InfinityWireStreamItem => ({
+  ): InfinityStreamChunk => ({
     ToolCallDelta: {
       id,
-      internal_call_id: id,
       content: { Delta: delta },
     },
   }),
-  final: (usage?: Usage | null): InfinityWireStreamItem => ({
-    Final: { usage: usage ? toRigUsage(usage) : null },
-  }),
-  error: (message: unknown): InfinityWireStreamItem => ({
-    Error: String(message),
+  final: (usage?: Usage | null): InfinityStreamChunk => ({
+    Final: { usage: usage ? toInfinityUsage(usage) : null },
   }),
 };
 
-function toRigUsage(usage: Usage): InfinityRigUsage {
+function toInfinityUsage(usage: Usage): InfinityUsage {
   // pi-ai keeps billable uncached input separate from cache reads/writes,
-  // while rig's `input_tokens` represents the full prompt/context size.
-  // Infinity's live context meter is based on `input_tokens`, so report the
-  // full prompt tokens here instead of only the uncached portion.
+  // while Infinity's `input_tokens` represents the full prompt/context size.
   const cachedInputTokens = usage.cacheRead;
   const promptCacheTokens = usage.cacheRead + usage.cacheWrite;
   const componentTotalTokens = usage.input + usage.output + promptCacheTokens;
@@ -154,6 +145,7 @@ function toModelEntry(model: Model<Api>): InfinityModelEntry {
     display_name: `${model.name} (${model.provider})`,
     context_window: model.contextWindow,
     max_output_tokens: model.maxTokens,
+    supports_image_input: model.input.includes("image"),
   };
 }
 
@@ -210,7 +202,6 @@ async function invokeModel(
 
   const context = wireCompletionRequestToPiContext(request);
   const options: SimpleStreamOptions = {};
-  if (request.temperature !== null) options.temperature = request.temperature;
   if (request.max_tokens !== null) options.maxTokens = request.max_tokens;
   if (auth.apiKey !== undefined) options.apiKey = auth.apiKey;
   if (auth.headers !== undefined) options.headers = auth.headers;
@@ -234,7 +225,7 @@ async function invokeModel(
       }
     }
   } catch (error) {
-    writeLine(providerResponse.chunk(wireItem.error(errorMessage(error))));
+    writeLine(providerResponse.chunkError(errorMessage(error)));
   }
   writeLine(providerResponse.streamEnd());
 }
@@ -250,34 +241,24 @@ function createEventTranslationState(): EventTranslationState {
 function eventToWireItems(
   event: AssistantMessageEvent,
   state: EventTranslationState,
-): InfinityWireStreamItem[] {
+): InfinityStreamChunk[] {
   switch (event.type) {
     case "text_delta":
-      return [wireItem.message(event.delta)];
+      return [wireItem.text(event.delta)];
     case "thinking_delta":
       return [wireItem.reasoningDelta(event.delta)];
     case "thinking_end":
-      if (event.partial.content[event.contentIndex]!.type !== "thinking") {
+      if (event.partial.content[event.contentIndex]?.type !== "thinking") {
         throw new Error(
           `pi assistant message event ${JSON.stringify(event)} content did not end with expected thinking content`,
         );
       }
 
       return [
-        {
-          Reasoning: {
-            id: null,
-            content: {
-              type: "text",
-              content: {
-                text: event.content,
-                signature:
-                  (event.partial.content[event.contentIndex] as ThinkingContent)
-                    .thinkingSignature ?? null,
-              },
-            },
-          },
-        },
+        thinkingToWireReasoning(
+          event.partial.content[event.contentIndex] as ThinkingContent,
+          event.content,
+        ),
       ];
     case "toolcall_start":
       return maybeToolCallNameDelta(event, state);
@@ -296,10 +277,37 @@ function eventToWireItems(
     case "error":
       if (!event.error.errorMessage)
         throw new Error("pi error event is missing errorMessage");
-      return [wireItem.error(event.error.errorMessage)];
+      throw new Error(event.error.errorMessage);
     default:
       return [];
   }
+}
+
+function thinkingToWireReasoning(
+  thinking: ThinkingContent,
+  text: string,
+): InfinityStreamChunk {
+  let content: InfinityReasoningContent;
+  if (thinking.redacted) {
+    if (!thinking.thinkingSignature) {
+      throw new Error("pi redacted thinking is missing its opaque payload");
+    }
+    content = {
+      type: "redacted",
+      content: { data: thinking.thinkingSignature },
+    };
+  } else {
+    const textContent: Extract<
+      InfinityReasoningContent,
+      { type: "text" }
+    >["content"] = { text };
+    if (thinking.thinkingSignature !== undefined) {
+      textContent.signature = thinking.thinkingSignature;
+    }
+    content = { type: "text", content: textContent };
+  }
+
+  return { Reasoning: { id: null, content: [content] } };
 }
 
 function partialToolCall(event: {
@@ -319,7 +327,7 @@ function partialToolCall(event: {
 function maybeToolCallNameDelta(
   event: { type: string; contentIndex: number; partial: AssistantMessage },
   state: EventTranslationState,
-): InfinityWireStreamItem[] {
+): InfinityStreamChunk[] {
   const toolCall = partialToolCall(event);
   if (toolCall.name.length === 0) return [];
 
@@ -367,14 +375,9 @@ function wireCompletionRequestToPiContext(
 ): Context {
   const messages: PiMessage[] = [];
   const toolCallNames = new Map<string, string>();
-  for (const message of asMany(request.chat_history)) {
-    const converted = wireMessageToPiMessage(message, toolCallNames);
-    appendPiMessage(messages, converted);
-  }
-  if (request.documents.length > 0) {
-    throw new Error(
-      "Infinity request documents are not yet supported by this provider",
-    );
+  for (const message of request.chat_history) {
+    const converted = wireMessageToPiMessages(message, toolCallNames);
+    for (const piMessage of converted) appendPiMessage(messages, piMessage);
   }
   const context: Context = {
     messages,
@@ -384,53 +387,57 @@ function wireCompletionRequestToPiContext(
   return context;
 }
 
-function wireMessageToPiMessage(
+function wireMessageToPiMessages(
   message: InfinityMessage,
   toolCallNames: Map<string, string>,
-): PiMessage {
+): PiMessage[] {
   if (message.role === "user") {
-    const parts = asMany(message.content);
+    const parts = message.content;
     if (parts.length === 0)
       throw new Error("Infinity user message content must not be empty");
 
-    const toolResults = parts.filter((part) => part.type === "toolresult");
-    if (toolResults.length > 0) {
-      if (parts.length !== 1) {
-        throw new Error(
-          "Infinity tool result content cannot be mixed with other user content in one pi message",
-        );
-      }
-      const toolResult = toolResults[0];
-      if (!toolResult)
-        throw new Error(
-          "internal error: expected one Infinity tool result content part",
-        );
-      return toolResultToPiMessage(toolResult, toolCallNames);
-    }
-
-    return {
-      role: "user",
-      content: parts.map(userNonToolContentToPi),
-      timestamp: Date.now(),
+    const messages: PiMessage[] = [];
+    let userContent: Array<TextContent | ImageContent> = [];
+    const flushUserContent = () => {
+      if (userContent.length === 0) return;
+      messages.push({
+        role: "user",
+        content: userContent,
+        timestamp: Date.now(),
+      });
+      userContent = [];
     };
+
+    for (const part of parts) {
+      if (part.type === "toolresult") {
+        flushUserContent();
+        messages.push(toolResultToPiMessage(part, toolCallNames));
+      } else {
+        userContent.push(userNonToolContentToPi(part));
+      }
+    }
+    flushUserContent();
+    return messages;
   }
 
   const content = assistantContentToPi(message.content);
   for (const block of content) {
     if (block.type === "toolCall") toolCallNames.set(block.id, block.name);
   }
-  return {
-    role: "assistant",
-    content,
-    api: "unknown",
-    provider: "infinity",
-    model: "history",
-    usage: emptyUsage(),
-    stopReason: content.some((block) => block.type === "toolCall")
-      ? "toolUse"
-      : "stop",
-    timestamp: Date.now(),
-  };
+  return [
+    {
+      role: "assistant",
+      content,
+      api: "unknown",
+      provider: "infinity",
+      model: "history",
+      usage: emptyUsage(),
+      stopReason: content.some((block) => block.type === "toolCall")
+        ? "toolUse"
+        : "stop",
+      timestamp: Date.now(),
+    },
+  ];
 }
 
 function appendPiMessage(messages: PiMessage[], message: PiMessage): void {
@@ -475,17 +482,18 @@ function assistantText(message: AssistantMessage): string {
 }
 
 function assistantContentToPi(
-  content: OneOrMany<InfinityAssistantContent>,
+  content: InfinityAssistantContent[],
 ): AssistantMessage["content"] {
-  const blocks = asMany(content).map((part) => {
-    if (isRawToolCall(part)) return toolCallToPi(part);
-    if (isRawReasoning(part)) return reasoningToPi(part);
-    if (isMediaContent(part))
-      throw new Error(
-        "Infinity assistant image/media content is not supported by pi assistant history",
-      );
-    return { type: "text" as const, text: part.text };
-  });
+  const blocks: AssistantMessage["content"] = [];
+  for (const part of content) {
+    if (isToolCall(part)) {
+      blocks.push(toolCallToPi(part));
+    } else if (isReasoning(part)) {
+      blocks.push(...reasoningToPi(part));
+    } else {
+      blocks.push({ type: "text", text: part.text });
+    }
+  }
   if (blocks.length === 0)
     throw new Error("Infinity assistant message content must not be empty");
   return blocks;
@@ -498,14 +506,7 @@ function userNonToolContentToPi(
     case "text":
       return { type: "text", text: part.text };
     case "image":
-      return mediaContentToPiImage(part);
-    case "audio":
-    case "video":
-      throw new Error(
-        `Infinity user ${part.type} content is not supported by pi`,
-      );
-    case "document":
-      return { type: "text", text: documentContentToPiText(part) };
+      return imageToPi(part);
     case "toolresult":
       throw new Error(
         "internal error: tool result reached non-tool user content conversion",
@@ -513,40 +514,46 @@ function userNonToolContentToPi(
   }
 }
 
-function toolCallToPi(value: InfinityRawToolCall): PiToolCall {
+function toolCallToPi(value: InfinityToolCall): PiToolCall {
   const toolCall: PiToolCall = {
     type: "toolCall",
     id: value.id,
     name: value.function.name,
     arguments: value.function.arguments,
   };
-  if (value.signature !== null) toolCall.thoughtSignature = value.signature;
   return toolCall;
 }
 
-function reasoningToPi(value: InfinityReasoningBlock): ThinkingContent {
-  if (value.content.length !== 1) {
-    throw new Error(
-      `Infinity reasoning block has ${value.content.length} content items; pi history supports exactly one thinking text item`,
-    );
-  }
-  const [block] = value.content;
-  if (!block || block.type !== "text") {
-    throw new Error(
-      `Infinity reasoning content '${block?.type ?? "missing"}' cannot be represented losslessly in pi history`,
-    );
-  }
-  const thinking: ThinkingContent = {
-    type: "thinking",
-    thinking: block.content.text,
-  };
-  if (
-    block.content.signature !== undefined &&
-    block.content.signature !== null
-  ) {
-    thinking.thinkingSignature = block.content.signature;
-  }
-  return thinking;
+function reasoningToPi(value: InfinityReasoning): ThinkingContent[] {
+  return value.content.map((block): ThinkingContent => {
+    switch (block.type) {
+      case "text": {
+        const thinking: ThinkingContent = {
+          type: "thinking",
+          thinking: block.content.text,
+        };
+        if (block.content.signature) {
+          thinking.thinkingSignature = block.content.signature;
+        }
+        return thinking;
+      }
+      case "encrypted":
+        return {
+          type: "thinking",
+          thinking: "",
+          thinkingSignature: block.content,
+        };
+      case "redacted":
+        return {
+          type: "thinking",
+          thinking: "[Reasoning redacted]",
+          thinkingSignature: block.content.data,
+          redacted: true,
+        };
+      case "summary":
+        return { type: "thinking", thinking: block.content };
+    }
+  });
 }
 
 function toolResultToPiMessage(
@@ -568,13 +575,13 @@ function toolResultToPiMessage(
   };
 }
 
-function toolResultContentToPi(content: OneOrMany<InfinityToolResultContent>) {
-  const parts = asMany(content).map((part) => {
+function toolResultContentToPi(content: InfinityToolResultContent[]) {
+  const parts = content.map((part) => {
     switch (part.type) {
       case "text":
         return { type: "text" as const, text: part.text };
       case "image":
-        return mediaContentToPiImage(part);
+        return imageToPi(part);
     }
   });
   if (parts.length === 0)
@@ -582,14 +589,10 @@ function toolResultContentToPi(content: OneOrMany<InfinityToolResultContent>) {
   return parts;
 }
 
-function mediaContentToPiImage(value: InfinityMediaContent) {
-  if (
-    value.data.type !== "base64" &&
-    value.data.type !== "url" &&
-    value.data.type !== "string"
-  ) {
+function imageToPi(value: InfinityImage): ImageContent {
+  if (value.data.type !== "base64") {
     throw new Error(
-      `Infinity image content source '${value.data.type}' is not supported by pi`,
+      "Infinity URL image content is not supported by pi; use a base64 image source",
     );
   }
   if (!value.media_type)
@@ -597,41 +600,25 @@ function mediaContentToPiImage(value: InfinityMediaContent) {
   return {
     type: "image" as const,
     data: value.data.value,
-    mimeType: `image/${value.media_type}`,
+    mimeType: imageMediaTypeToMime(value.media_type),
   };
 }
 
-function documentContentToPiText(value: InfinityMediaContent): string {
-  if (value.data.type !== "string") {
-    throw new Error(
-      `Infinity document source '${value.data.type}' cannot be represented losslessly as pi user text`,
-    );
-  }
-  return value.data.value;
+function imageMediaTypeToMime(mediaType: InfinityImageMediaType): string {
+  if (mediaType === "svg") return "image/svg+xml";
+  return `image/${mediaType}`;
 }
 
-function isRawToolCall(
+function isToolCall(
   value: InfinityAssistantContent,
-): value is InfinityRawToolCall {
-  return (
-    "function" in value &&
-    typeof value.function === "object" &&
-    value.function !== null &&
-    "name" in value.function &&
-    typeof value.function.name === "string"
-  );
+): value is InfinityToolCall {
+  return "function" in value;
 }
 
-function isRawReasoning(
+function isReasoning(
   value: InfinityAssistantContent,
-): value is InfinityReasoningBlock {
-  return "content" in value && Array.isArray(value.content);
-}
-
-function isMediaContent(
-  value: InfinityAssistantContent,
-): value is InfinityMediaContent {
-  return "data" in value;
+): value is InfinityReasoning {
+  return "content" in value;
 }
 
 function wireToolToPiTool(tool: InfinityToolDefinition): Tool {
@@ -640,18 +627,6 @@ function wireToolToPiTool(tool: InfinityToolDefinition): Tool {
     description: tool.description,
     parameters: tool.parameters,
   };
-}
-
-function asMany<T>(value: OneOrMany<T> | null | undefined): T[] {
-  if (value == null) return [];
-  if (Array.isArray(value)) return value;
-  if (typeof value === "object") {
-    if ("Many" in value && Array.isArray(value.Many)) return value.Many;
-    if ("many" in value && Array.isArray(value.many)) return value.many;
-    if ("One" in value) return [value.One];
-    if ("one" in value) return [value.one];
-  }
-  return [value as T];
 }
 
 function emptyUsage(): Usage {
