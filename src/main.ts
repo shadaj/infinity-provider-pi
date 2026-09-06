@@ -4,12 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs/promises";
 import process from "node:process";
-import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import type {
   Api,
   AssistantMessage,
   AssistantMessageEvent,
-  AssistantMessageEventStream,
   Context,
   SimpleStreamOptions,
   ImageContent,
@@ -150,7 +148,7 @@ function toModelEntry(model: Model<Api>): InfinityModelEntry {
 }
 
 function findModel(
-  models: Model<Api>[],
+  models: readonly Model<Api>[],
   modelId: string,
 ): Model<Api> | undefined {
   let model = models.find((m) => modelKey(m) === modelId);
@@ -161,13 +159,13 @@ function findModel(
 }
 
 async function listModels(): Promise<InfinityModelEntry[]> {
-  const { modelRegistry } = await getServices();
-  modelRegistry.refresh();
+  const { modelRuntime } = await getServices();
+  await modelRuntime.refresh();
   const includeUnavailable =
     process.env.PI_INFINITY_INCLUDE_UNAVAILABLE === "1";
   const models = includeUnavailable
-    ? modelRegistry.getAll()
-    : modelRegistry.getAvailable();
+    ? modelRuntime.getModels()
+    : modelRuntime.getAvailableSnapshot();
   return [...models].reverse().map(toModelEntry);
 }
 
@@ -176,45 +174,21 @@ async function invokeModel(
   request: InfinityCompletionRequest,
   writeLine: WriteLine,
 ): Promise<void> {
-  const { modelRegistry } = await getServices();
-  modelRegistry.refresh();
-  const model = findModel(modelRegistry.getAll(), modelId);
+  const { modelRuntime } = await getServices();
+  await modelRuntime.refresh();
+  const model = findModel(modelRuntime.getModels(), modelId);
   if (!model) {
     writeLine(providerResponse.error(`pi model not found: ${modelId}`));
-    return;
-  }
-
-  const apiProvider = getApiProvider(model.api);
-  if (!apiProvider?.streamSimple) {
-    writeLine(
-      providerResponse.error(
-        `pi API provider not available for api '${model.api}'`,
-      ),
-    );
-    return;
-  }
-
-  const auth = await modelRegistry.getApiKeyAndHeaders(model);
-  if (!auth.ok) {
-    writeLine(providerResponse.error(auth.error));
     return;
   }
 
   const context = wireCompletionRequestToPiContext(request);
   const options: SimpleStreamOptions = {};
   if (request.max_tokens !== null) options.maxTokens = request.max_tokens;
-  if (auth.apiKey !== undefined) options.apiKey = auth.apiKey;
-  if (auth.headers !== undefined) options.headers = auth.headers;
   const reasoning = getReasoningLevel(model, request);
   if (reasoning !== undefined) options.reasoning = reasoning;
 
-  let stream: AssistantMessageEventStream;
-  try {
-    stream = apiProvider.streamSimple(model, context, options);
-  } catch (error) {
-    writeLine(providerResponse.error(errorMessage(error)));
-    return;
-  }
+  const stream = modelRuntime.streamSimple(model, context, options);
 
   writeLine(providerResponse.invokeStarted());
   const eventTranslationState = createEventTranslationState();
