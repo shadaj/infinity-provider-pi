@@ -19,6 +19,7 @@ import type {
   Tool,
   ToolCall as PiToolCall,
   Usage,
+  JsonObject,
 } from "@earendil-works/pi-ai";
 import { createAgentSessionServices } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionServices } from "@earendil-works/pi-coding-agent";

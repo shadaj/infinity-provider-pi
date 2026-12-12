@@ -1,4 +1,4 @@
-import type { Tool } from "@earendil-works/pi-ai";
+import type { JsonObject, Tool } from "@earendil-works/pi-ai";
 
 // TypeScript mirrors of infinity-provider-protocol's serde wire shapes.
 
@@ -66,7 +66,7 @@ export interface InfinityToolCall {
   call_id?: string | null;
   function: {
     name: string;
-    arguments: Record<string, unknown>;
+    arguments: JsonObject;
   };
 }
 
